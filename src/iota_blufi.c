@@ -303,6 +303,13 @@ void blufi_dh_negotiate_data_handler(uint8_t *data, int len, uint8_t **output_da
 }
 int blufi_security_init(void)
 {
+	blufi_proto_unlock();
+
+	if (blufi_sec != NULL) {
+		blufi_proto_unlock();
+		return 0;
+	}
+
 	blufi_sec = malloc(sizeof(struct blufi_security));
 	if (blufi_sec == NULL) {
 		return -ENOMEM;
@@ -314,6 +321,8 @@ int blufi_security_init(void)
 	mbedtls_aes_init(&blufi_sec->aes);
 
 	memset(blufi_sec->iv, 0x0, sizeof(blufi_sec->iv));
+
+	blufi_proto_unlock();
 	return 0;
 }
 
@@ -400,6 +409,19 @@ BT_GATT_SERVICE_DEFINE(blufi_svc,
 
 #define BLUFI_E2P_ATTR (&blufi_svc.attrs[4])
 
+static struct bt_conn *blufi_conn_get(void)
+{
+	struct bt_conn *conn = NULL;
+	k_spinlock_key_t key = k_spin_lock(&blufi_conn_lock);
+
+	if (blufi_conn != NULL) {
+		conn = bt_conn_ref(blufi_conn);
+	}
+
+	k_spin_unlock(&blufi_conn_lock, key);
+	return conn;
+}
+
 int blufi_send_to_phone(const uint8_t *data, uint16_t len)
 {
 	struct bt_conn *conn = blufi_conn;
@@ -419,6 +441,46 @@ int blufi_send_to_phone(const uint8_t *data, uint16_t len)
 	}
 
 	return bt_gatt_notify(conn, BLUFI_E2P_ATTR, data, len);
+}
+
+uint16_t blufi_get_mtu(void)
+{
+	struct bt_conn *conn = blufi_conn_get();
+	uint16_t mtu;
+
+	if (conn == NULL) {
+		return BLUFI_MIN_MTU;
+	}
+
+	mtu = bt_gatt_get_mtu(conn);
+	bt_conn_unref(conn);
+
+	/* Zephyr returns 0 if the link has just gone down. Never pass that on:
+	 * the protocol layer subtracts its header sizes from this number. */
+	return MAX(mtu, BLUFI_MIN_MTU);
+}
+
+/* Replaces esp_blufi_disconnect(): end the BLE link with the phone. */
+int blufi_ble_disconnect(void)
+{
+	struct bt_conn *conn = blufi_conn_get();
+	int err;
+
+	if (conn == NULL) {
+		return -ENOTCONN;
+	}
+
+	err = bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+	bt_conn_unref(conn);
+	return err;
+}
+
+/* Hand an event to the application's callback (if one was given). */
+void blufi_deliver_event(enum blufi_event event, const uint8_t *data, size_t len)
+{
+	if (blufi_event_cb != NULL) {
+		blufi_event_cb(event, data, len);
+	}
 }
 
 static const struct bt_data blufi_ad[] = {
@@ -517,16 +579,12 @@ static void blufi_thread_fn(void *p1, void *p2, void *p3)
 		switch (item.kind) {
 		case BLUFI_ITEM_CONNECTED:
 			blufi_proto_reset();
-			if (blufi_event_cb) {
-				blufi_event_cb(BLUFI_EVENT_CONNECTED, NULL, 0);
-			}
+			blufi_deliver_event(BLUFI_EVENT_BLE_CONNECT, NULL, 0);
 			break;
 
 		case BLUFI_ITEM_DISCONNECTED:
 			blufi_proto_reset();
-			if (blufi_event_cb) {
-				blufi_event_cb(BLUFI_EVENT_DISCONNECTED, NULL, 0);
-			}
+			blufi_deliver_event(BLUFI_EVENT_BLE_DISCONNECT, NULL, 0);
 			break;
 
 		case BLUFI_ITEM_FRAME:
